@@ -1,3 +1,4 @@
+// Model-output: Claude Opus 5.5
 /**
  * @typedef {object} PathItem
  * @property {"Dir"|"SymlinkDir"|"File"|"SymlinkFile"} path_type
@@ -1092,11 +1093,18 @@ function formatDirSize(size) {
 }
 
 function formatFileSize(size, unit) {
-  const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const i = Math.max(0, unit ? sizes.indexOf(unit) : (size > 0 ? parseInt(Math.floor(Math.log(size) / Math.log(1024))) : 0));
-  const raw = size > 0 ? size / Math.pow(1024, i) : 0;
-  if (i === 0) return [Math.round(raw), "B"];
-  return [raw.toFixed(1), sizes[i]];
+  const sizes = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  // Whole bytes, one decimal place in larger units.
+  const round = (i) => {
+    const value = (size || 0) / Math.pow(1000, i);
+    return i === 0 ? Math.round(value) : Math.round(value * 10) / 10;
+  };
+  // Without a unit, take the first one in which the size rounds to below 1000.
+  let i = Math.max(0, sizes.indexOf(unit));
+  if (!unit) {
+    while (round(i) >= 1000 && i < sizes.length - 1) i++;
+  }
+  return [i === 0 ? round(i) : round(i).toFixed(1), sizes[i]];
 }
 
 function formatDuration(seconds) {
