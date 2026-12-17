@@ -616,7 +616,8 @@ impl Server {
                     } else if is_miss {
                         status_not_found(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
-                        self.handle_copy(path, &req, &mut res).await?
+                        self.handle_copy(path, &req, user.as_deref(), &mut res)
+                            .await?
                     }
                 }
                 "MOVE" => {
@@ -629,7 +630,8 @@ impl Server {
                     } else if is_dir && Self::has_restricted_descendant(&access_paths) {
                         DufsErrorCode::ReadonlyDescendant.respond(&mut res);
                     } else if check_preconditions_for_meta(headers, meta.as_ref(), &mut res) {
-                        self.handle_move(path, &req, &mut res).await?
+                        self.handle_move(path, &req, user.as_deref(), &mut res)
+                            .await?
                     }
                 }
                 "LOCK" => {
@@ -1483,8 +1485,14 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_copy(&self, path: &Path, req: &HeadRequest, res: &mut Response) -> Result<()> {
-        let dest = match self.extract_dest(req, res).await {
+    async fn handle_copy(
+        &self,
+        path: &Path,
+        req: &HeadRequest,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Result<()> {
+        let dest = match self.extract_dest(req, user, res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -1541,8 +1549,14 @@ impl Server {
         Ok(())
     }
 
-    async fn handle_move(&self, path: &Path, req: &HeadRequest, res: &mut Response) -> Result<()> {
-        let dest = match self.extract_dest(req, res).await {
+    async fn handle_move(
+        &self,
+        path: &Path,
+        req: &HeadRequest,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Result<()> {
+        let dest = match self.extract_dest(req, user, res).await {
             Some(dest) => dest,
             None => {
                 return Ok(());
@@ -1765,7 +1779,17 @@ impl Server {
             .unwrap_or_default()
     }
 
-    async fn extract_dest(&self, req: &HeadRequest, res: &mut Response) -> Option<PathBuf> {
+    /// Resolve and authorize the `Destination` of a `COPY` or `MOVE`.
+    ///
+    /// `user` is the user whom the request's guard authenticated, or `None` for
+    /// an anonymous request. Returns the destination's path on disk, or `None`
+    /// after writing the error response to `res`.
+    async fn extract_dest(
+        &self,
+        req: &HeadRequest,
+        user: Option<&str>,
+        res: &mut Response,
+    ) -> Option<PathBuf> {
         let headers = req.headers();
         let dest_path = match self
             .extract_destination_header(headers)
@@ -1782,33 +1806,22 @@ impl Server {
             return None;
         }
 
-        let authorization = headers.get(AUTHORIZATION);
-        let request_target = req.uri().to_string();
-        let guard = self
+        let access_paths = self
             .args
             .auth
-            .guard(
-                &dest_path,
-                req.method(),
-                &request_target,
-                authorization,
-                None,
-                false,
-                &self.args.serve_path,
-                self.args.set.digest_auth_timeout,
-            )
+            .guard_authenticated(user, &dest_path, req.method(), &self.args.serve_path)
             .await;
 
-        match guard {
-            (_, Some(access_paths), _, _)
+        match access_paths {
+            Some(access_paths)
                 if req.method().as_str() == "MOVE"
                     && Self::has_restricted_descendant(&access_paths) =>
             {
                 DufsErrorCode::ReadonlyDescendant.respond(res);
                 return None;
             }
-            (_, Some(_), _, _) => {}
-            _ => {
+            Some(_) => {}
+            None => {
                 DufsErrorCode::Forbidden.respond(res);
                 return None;
             }

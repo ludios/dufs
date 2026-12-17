@@ -293,6 +293,30 @@ fn auth_basic(
 }
 
 #[rstest]
+fn auth_webdav_move_and_copy_allowed(
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let origin_url = format!("{}dir1/test.html", server.url());
+    let moved_url = format!("{}test2.html", server.url());
+    let copied_url = format!("{}dir1/test3.html", server.url());
+    let resp = send_with_digest_auth(
+        fetch!(b"MOVE", &origin_url).header("Destination", &moved_url),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 204);
+    let resp = send_with_digest_auth(
+        fetch!(b"COPY", &moved_url).header("Destination", &copied_url),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 204);
+    let resp = send_with_digest_auth(fetch!(b"GET", &copied_url), "user", "pass")?;
+    assert_eq!(resp.status(), 200);
+    Ok(())
+}
+
+#[rstest]
 fn auth_webdav_move(
     #[with(&["--auth", "user:pass@/:rw", "--auth", "user3:pass3@/dir1:rw", "-A"])]
     server: TestServer,

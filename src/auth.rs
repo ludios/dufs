@@ -261,6 +261,34 @@ impl AccessControl {
         (None, None, false, false)
     }
 
+    /// Authorize a second path of a request that `guard` has already
+    /// authenticated, such as the `Destination` of a `COPY` or `MOVE`.
+    ///
+    /// `user` is the user name that `guard` returned for the request, or `None`
+    /// for an anonymous request. The credentials aren't checked again: a Digest
+    /// request carries one nonce count, which `guard` has recorded, so checking
+    /// the same `Authorization` header twice would reject it as a replay.
+    ///
+    /// Returns the access paths of the principal at `path`, or `None` when the
+    /// principal may not use `method` there.
+    pub async fn guard_authenticated(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+    ) -> Option<AccessPaths> {
+        if self.empty {
+            return Some(AccessPaths::new(AccessPerm::ReadWrite));
+        }
+        let access_paths = match user {
+            Some(user) => &self.users.get(user)?.1,
+            None => self.anonymous.as_ref()?,
+        };
+        self.guard_with_target(access_paths, path, method, root)
+            .await
+    }
+
     /// Resolve `path` against `access_paths` for `method`, and require the same
     /// principal to be authorized for the canonical target as well.
     ///
