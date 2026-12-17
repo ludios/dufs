@@ -23,7 +23,10 @@ use std::{
     collections::HashMap,
     fmt,
     path::{Component, Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 use uuid::Uuid;
@@ -33,6 +36,11 @@ const REALM: &str = "DUFS";
 /// authenticated clients can add entries, and expired entries are pruned, but
 /// the cap keeps a long-running server's memory use predictable.
 const MAX_NONCE_COUNTS: usize = 10_000;
+/// How many nonce counts, counted down from the highest one seen, the replay
+/// table remembers for a nonce. A browser numbers the requests that it sends in
+/// parallel, and the server can check them in another order, so a count below
+/// the highest one is accepted once if it lies in this window.
+const NONCE_COUNT_WINDOW: u32 = u64::BITS;
 /// Upper bound on the depth of an auth rule path. The permission tree is built
 /// and traversed recursively, so an absurdly deep rule would otherwise risk a
 /// stack overflow (which aborts the process under `panic = "abort"`).
@@ -45,13 +53,20 @@ lazy_static! {
         h.consume(std::process::id().to_be_bytes());
         h
     };
-    /// Highest `nc` seen for each `(nonce, user)` pair, together with the unix
-    /// time at which the entry can be dropped. Digest replay protection relies
-    /// on this table: a nonce may be used many times (with increasing counts),
-    /// but the same count must never be accepted twice.
-    static ref NONCE_COUNTS: Mutex<HashMap<(String, String), (u32, u64)>> =
-        Mutex::new(HashMap::new());
+    /// Digest replay protection relies on this table: a nonce may be used many
+    /// times, but the same count must not be accepted twice.
+    static ref NONCE_COUNTS: Mutex<NonceCounts> = Mutex::new(HashMap::new());
 }
+
+/// For each `(nonce, user)` pair: the highest `nc` seen, a bitmap of the counts
+/// seen among the last `NONCE_COUNT_WINDOW` (bit `i` stands for the highest
+/// count minus `i`), and the unix time at which the entry can be dropped.
+type NonceCounts = HashMap<(String, String), (u32, u64, u64)>;
+
+/// Unix time at which `NONCE_COUNTS` last dropped entries that hadn't expired,
+/// or 0 if it never did. A nonce minted before that time may have lost the
+/// record of its used counts, so it is answered as stale.
+static NONCE_COUNTS_DROPPED_AT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AccessControl {
@@ -1113,56 +1128,82 @@ fn check_digest_auth(
 
     // Only record the nonce count once the response has been verified, so
     // unauthenticated clients cannot grow the table.
-    if !record_nonce_count(
+    Some(record_nonce_count(
         std::str::from_utf8(nonce).ok()?,
         auth_user,
         nc,
         digest_auth_timeout,
-    ) {
-        return Some(AuthResult::Invalid);
-    }
-    Some(AuthResult::Valid)
+    ))
 }
 
-/// Remember the highest `nc` seen for `(nonce, user)` and reject values that
-/// were already used. Digest `nc` is an 8-digit hexadecimal counter that must
-/// strictly increase for a given nonce; seeing the same value twice means the
-/// Authorization header was replayed (RFC 7616 §3.2.2). Returns `false` for
-/// malformed or replayed counts.
-fn record_nonce_count(nonce: &str, user: &str, nc: &[u8], digest_auth_timeout: Duration) -> bool {
+/// Record that the request with count `nc` on `nonce` was made by `user`,
+/// whose digest response the caller has verified.
+///
+/// Digest `nc` is an 8-digit hexadecimal counter, starting at 1, that a client
+/// increases with each request on a nonce. The server can check requests sent
+/// in parallel in another order than the client numbered them, so a count
+/// below the highest one seen is accepted if it is among the last
+/// `NONCE_COUNT_WINDOW` counts and wasn't used before.
+///
+/// Returns `Invalid` for a malformed or zero count. Returns `Stale`, which
+/// makes the client go on with a fresh nonce without asking for the password
+/// again, for a count that was already used or lies below the window, and for
+/// a nonce whose used counts the table may have dropped. Returns `Valid`
+/// otherwise.
+fn record_nonce_count(
+    nonce: &str,
+    user: &str,
+    nc: &[u8],
+    digest_auth_timeout: Duration,
+) -> AuthResult {
     if nc.len() != 8 || !nc.iter().all(u8::is_ascii_hexdigit) {
-        return false;
+        return AuthResult::Invalid;
     }
     let Ok(nc) = std::str::from_utf8(nc) else {
-        return false;
+        return AuthResult::Invalid;
     };
-    let Ok(nc) = u32::from_str_radix(nc, 16) else {
-        return false;
+    let nc = match u32::from_str_radix(nc, 16) {
+        Ok(nc) if nc > 0 => nc,
+        _ => return AuthResult::Invalid,
     };
 
     let now = unix_now().as_secs();
     let expires = now.saturating_add(digest_auth_timeout.as_secs().max(1));
     let mut nonce_counts = NONCE_COUNTS.lock().unwrap();
     if nonce_counts.len() >= MAX_NONCE_COUNTS {
-        nonce_counts.retain(|_, (_, expires)| *expires > now);
+        nonce_counts.retain(|_, (_, _, expires)| *expires > now);
         // `retain` cannot make room if every tracked nonce is still fresh;
         // dropping all state is preferable to unbounded memory growth.
         if nonce_counts.len() >= MAX_NONCE_COUNTS {
             nonce_counts.clear();
+            NONCE_COUNTS_DROPPED_AT.store(now, Ordering::Relaxed);
         }
     }
     let key = (nonce.to_string(), user.to_string());
     match nonce_counts.get_mut(&key) {
-        Some((count, _)) => {
-            if nc <= *count {
-                return false;
+        Some((highest, seen, _)) => {
+            if nc > *highest {
+                let ahead = nc - *highest;
+                *seen = seen.checked_shl(ahead).unwrap_or(0) | 1;
+                *highest = nc;
+                return AuthResult::Valid;
             }
-            *count = nc;
-            true
+            let behind = *highest - nc;
+            if behind >= NONCE_COUNT_WINDOW || *seen & (1 << behind) != 0 {
+                return AuthResult::Stale;
+            }
+            *seen |= 1 << behind;
+            AuthResult::Valid
         }
         None => {
-            nonce_counts.insert(key, (nc, expires));
-            true
+            // The caller has validated the nonce, which starts with the time
+            // at which it was minted.
+            let minted = u64::from_str_radix(&nonce[..NONCE_TIME_LEN], 16).unwrap_or(0);
+            if minted < NONCE_COUNTS_DROPPED_AT.load(Ordering::Relaxed) {
+                return AuthResult::Stale;
+            }
+            nonce_counts.insert(key, (nc, 1, expires));
+            AuthResult::Valid
         }
     }
 }
@@ -2176,7 +2217,7 @@ mod tests {
         // replaying the exact same header must fail
         assert_eq!(
             check_auth(&auth, "GET", "/file.txt", user, "pass"),
-            AuthResult::Invalid
+            AuthResult::Stale
         );
         // a higher nonce count is accepted
         let next = digest_authorization(user, "pass", &nonce, "/file.txt", "00000002");
@@ -2184,16 +2225,59 @@ mod tests {
             check_auth(&next, "GET", "/file.txt", user, "pass"),
             AuthResult::Valid
         );
-        // and going backwards is a replay
+        // and a count that was already used is a replay
         let older = digest_authorization(user, "pass", &nonce, "/file.txt", "00000001");
         assert_eq!(
             check_auth(&older, "GET", "/file.txt", user, "pass"),
-            AuthResult::Invalid
+            AuthResult::Stale
         );
         // malformed / non-8-digit counts are rejected
         let malformed = digest_authorization(user, "pass", &nonce, "/file.txt", "000003");
         assert_eq!(
             check_auth(&malformed, "GET", "/file.txt", user, "pass"),
+            AuthResult::Invalid
+        );
+    }
+
+    #[test]
+    fn test_digest_nonce_counts_out_of_order() {
+        let user = "reorder-user";
+        let nonce = nonce_with_offset(50);
+        let check = |nc: &str| {
+            let auth = digest_authorization(user, "pass", &nonce, "/file.txt", nc);
+            check_auth(&auth, "GET", "/file.txt", user, "pass")
+        };
+        // parallel requests can be checked in another order than they were numbered
+        assert_eq!(check("00000003"), AuthResult::Valid);
+        assert_eq!(check("00000002"), AuthResult::Valid);
+        assert_eq!(check("00000001"), AuthResult::Valid);
+        // each count is still accepted only once
+        assert_eq!(check("00000002"), AuthResult::Stale);
+        assert_eq!(check("00000003"), AuthResult::Stale);
+        // counts start at 1
+        assert_eq!(check("00000000"), AuthResult::Invalid);
+        // the window holds the highest count and the 63 below it
+        assert_eq!(check("00000050"), AuthResult::Valid);
+        assert_eq!(check("00000010"), AuthResult::Stale);
+        assert_eq!(check("00000011"), AuthResult::Valid);
+        assert_eq!(check("00000011"), AuthResult::Stale);
+        // a used count stays used while the window moves over it
+        assert_eq!(check("00000052"), AuthResult::Valid);
+        assert_eq!(check("00000050"), AuthResult::Stale);
+        assert_eq!(check("00000051"), AuthResult::Valid);
+        // a jump of more than the window leaves the counts below it out
+        assert_eq!(check("00001000"), AuthResult::Valid);
+        assert_eq!(check("0000004f"), AuthResult::Stale);
+        assert_eq!(check("00000fff"), AuthResult::Valid);
+    }
+
+    #[test]
+    fn test_digest_zero_nonce_count_is_invalid() {
+        let user = "zero-user";
+        let nonce = nonce_with_offset(60);
+        let auth = digest_authorization(user, "pass", &nonce, "/file.txt", "00000000");
+        assert_eq!(
+            check_auth(&auth, "GET", "/file.txt", user, "pass"),
             AuthResult::Invalid
         );
     }
