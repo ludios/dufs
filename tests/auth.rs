@@ -293,30 +293,6 @@ fn auth_basic(
 }
 
 #[rstest]
-fn auth_webdav_move_and_copy_allowed(
-    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
-) -> Result<(), Error> {
-    let origin_url = format!("{}dir1/test.html", server.url());
-    let moved_url = format!("{}test2.html", server.url());
-    let copied_url = format!("{}dir1/test3.html", server.url());
-    let resp = send_with_digest_auth(
-        fetch!(b"MOVE", &origin_url).header("Destination", &moved_url),
-        "user",
-        "pass",
-    )?;
-    assert_eq!(resp.status(), 204);
-    let resp = send_with_digest_auth(
-        fetch!(b"COPY", &moved_url).header("Destination", &copied_url),
-        "user",
-        "pass",
-    )?;
-    assert_eq!(resp.status(), 204);
-    let resp = send_with_digest_auth(fetch!(b"GET", &copied_url), "user", "pass")?;
-    assert_eq!(resp.status(), 200);
-    Ok(())
-}
-
-#[rstest]
 fn auth_webdav_move(
     #[with(&["--auth", "user:pass@/:rw", "--auth", "user3:pass3@/dir1:rw", "-A"])]
     server: TestServer,
@@ -345,6 +321,32 @@ fn auth_webdav_copy(
         "pass3",
     )?;
     assert_eq!(resp.status(), 403);
+    Ok(())
+}
+
+#[rstest]
+fn auth_webdav_digest_move_and_copy_allowed(
+    #[with(&["--auth", "user:pass@/:rw", "-A"])] server: TestServer,
+) -> Result<(), Error> {
+    let origin_url = format!("{}dir1/test.html", server.url());
+    let dest_url = format!("{}dir1/moved.html", server.url());
+    let resp = send_with_digest_auth(
+        fetch!(b"MOVE", &origin_url).header("Destination", &dest_url),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 204);
+    assert!(server.path().join("dir1/moved.html").exists());
+
+    let origin_url = format!("{}test.html", server.url());
+    let dest_url = format!("{}test-copy.html", server.url());
+    let resp = send_with_digest_auth(
+        fetch!(b"COPY", &origin_url).header("Destination", &dest_url),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 204);
+    assert!(server.path().join("test-copy.html").exists());
     Ok(())
 }
 
@@ -399,6 +401,27 @@ fn index_only_regular_file_is_not_readable(
         let resp = send_with_digest_auth(request, "user", "pass")?;
         assert_eq!(resp.status(), expected, "{method} {path}");
     }
+
+    // The index-only regular file must also stay hidden from listings and
+    // WebDAV discovery, including its metadata.
+    let resp = send_with_digest_auth(
+        fetch!(b"GET", format!("{}?json", server.url())),
+        "user",
+        "pass",
+    )?;
+    assert_eq!(resp.status(), 200);
+    let json: serde_json::Value = serde_json::from_str(&resp.text()?)?;
+    let names: Vec<&str> = json["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["name"].as_str())
+        .collect();
+    assert!(!names.contains(&"test.txt"), "{names:?}");
+
+    let resp = send_with_digest_auth(fetch!(b"PROPFIND", server.url()), "user", "pass")?;
+    assert_eq!(resp.status(), 207);
+    assert!(!resp.text()?.contains("test.txt"));
     Ok(())
 }
 
@@ -991,6 +1014,30 @@ fn token_auth_cannot_renew(
     let resp = fetch!(b"GET", &url).send()?;
     assert_eq!(resp.status(), 401);
 
+    Ok(())
+}
+
+#[rstest]
+fn token_auth_only_generates_for_get_and_head(
+    #[with(&["-a", "user:pass@/:rw"])] server: TestServer,
+) -> Result<(), Error> {
+    let url = format!("{}index.html?tokengen", server.url());
+
+    let resp = fetch!(b"OPTIONS", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 401);
+
+    let resp = fetch!(b"POST", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 401);
+
+    let resp = fetch!(b"GET", &url)
+        .basic_auth("user", Some("pass"))
+        .send()?;
+    assert_eq!(resp.status(), 200);
+    assert!(!resp.text()?.is_empty());
     Ok(())
 }
 

@@ -273,7 +273,10 @@ impl Server {
         if has_query_flag(&query_params, "tokengen") {
             // A share token must not be able to mint another token, otherwise a
             // short-lived link could be renewed forever regardless of expiry.
-            if via_token {
+            // Token generation is only meaningful for GET/HEAD; other methods
+            // must not reach the handler, especially OPTIONS whose auth path
+            // intentionally skips ACL resolution.
+            if via_token || (method != Method::GET && method != Method::HEAD) {
                 self.auth_reject(&mut res, false)?;
                 return Ok(res);
             }
@@ -823,6 +826,9 @@ impl Server {
                 else {
                     continue;
                 };
+                if access.perm.indexonly() && !item.is_dir() {
+                    continue;
+                }
                 self.set_item_access(&mut item, access);
                 paths.push(item);
             }
@@ -1768,11 +1774,6 @@ impl Server {
             .unwrap_or_default()
     }
 
-    /// Resolve and authorize the `Destination` of a `COPY` or `MOVE`.
-    ///
-    /// `user` is the user whom the request's guard authenticated, or `None` for
-    /// an anonymous request. Returns the destination's path on disk, or `None`
-    /// after writing the error response to `res`.
     async fn extract_dest(
         &self,
         req: &HeadRequest,
@@ -1795,26 +1796,20 @@ impl Server {
             return None;
         }
 
-        let access_paths = self
+        let guard = self
             .args
             .auth
-            .guard_authenticated(user, &dest_path, req.method(), &self.args.serve_path)
+            .guard_for(user, &dest_path, req.method(), &self.args.serve_path)
             .await;
 
-        match access_paths {
-            Some(access_paths)
-                if req.method().as_str() == "MOVE"
-                    && Self::has_restricted_descendant(&access_paths) =>
-            {
-                DufsErrorCode::ReadonlyDescendant.respond(res);
-                return None;
-            }
-            Some(_) => {}
-            None => {
-                DufsErrorCode::Forbidden.respond(res);
-                return None;
-            }
+        let Some(access_paths) = guard else {
+            DufsErrorCode::Forbidden.respond(res);
+            return None;
         };
+        if req.method().as_str() == "MOVE" && Self::has_restricted_descendant(&access_paths) {
+            DufsErrorCode::ReadonlyDescendant.respond(res);
+            return None;
+        }
 
         let dest = match self.join_path(&dest_path) {
             Some(dest) => dest,
@@ -1954,6 +1949,12 @@ impl Server {
             else {
                 return;
             };
+            // An index-only regular file is only a traversal node for a
+            // configured descendant rule; direct requests to it are denied,
+            // so do not expose it or its metadata in listings either.
+            if access.perm.indexonly() && !item.is_dir() {
+                return;
+            }
             self.set_item_access(&mut item, access);
             paths.push(item);
         }

@@ -270,34 +270,6 @@ impl AccessControl {
         (None, None, false, false)
     }
 
-    /// Authorize a second path of a request that `guard` has already
-    /// authenticated, such as the `Destination` of a `COPY` or `MOVE`.
-    ///
-    /// `user` is the user name that `guard` returned for the request, or `None`
-    /// for an anonymous request. The credentials aren't checked again: a Digest
-    /// request carries one nonce count, which `guard` has recorded, so checking
-    /// the same `Authorization` header twice would reject it as a replay.
-    ///
-    /// Returns the access paths of the principal at `path`, or `None` when the
-    /// principal may not use `method` there.
-    pub async fn guard_authenticated(
-        &self,
-        user: Option<&str>,
-        path: &str,
-        method: &Method,
-        root: &Path,
-    ) -> Option<AccessPaths> {
-        if self.empty {
-            return Some(AccessPaths::new(AccessPerm::ReadWrite));
-        }
-        let access_paths = match user {
-            Some(user) => &self.users.get(user)?.1,
-            None => self.anonymous.as_ref()?,
-        };
-        self.guard_with_target(access_paths, path, method, root)
-            .await
-    }
-
     /// Resolve `path` against `access_paths` for `method`, and require the same
     /// principal to be authorized for the canonical target as well.
     ///
@@ -384,6 +356,31 @@ impl AccessControl {
             // The target itself has no effective permission; fail closed.
             None => true,
         }
+    }
+
+    /// Authorize an additional path for a principal that has already been
+    /// authenticated for the current request.
+    ///
+    /// This is used for secondary request targets such as WebDAV `Destination`
+    /// headers. It must not validate the credentials again: digest replay
+    /// protection records the request's nonce count once, so a second check
+    /// with the same `Authorization` header would reject the request.
+    pub async fn guard_for(
+        &self,
+        user: Option<&str>,
+        path: &str,
+        method: &Method,
+        root: &Path,
+    ) -> Option<AccessPaths> {
+        if self.empty {
+            return Some(AccessPaths::new(AccessPerm::ReadWrite));
+        }
+        let access_paths = match user {
+            Some(user) => self.users.get(user).map(|(_, access_paths)| access_paths)?,
+            None => self.anonymous.as_ref()?,
+        };
+        self.guard_with_target(access_paths, path, method, root)
+            .await
     }
 
     /// Whether `user` may perform `method` on `path`, including the canonical
