@@ -97,15 +97,18 @@ impl AccessControl {
         let mut account_paths_pairs = vec![];
         for rule in &new_raw_rules {
             let (account, paths) = split_account_paths(rule)
-                .ok_or_else(|| anyhow!("Invalid auth `{}`", redact_rule(rule)))?;
+                .ok_or_else(|| anyhow!("Invalid auth: a rule lacks `@/` before its paths"))?;
             if account.is_empty() {
                 if annoy_paths.is_some() {
                     bail!("Invalid auth, no duplicate anonymous rules");
                 }
                 annoy_paths = Some(paths)
             } else if let Some((user, pass)) = account.split_once(':') {
-                if user.is_empty() || pass.is_empty() {
-                    bail!("Invalid auth `{}`", redact_rule(rule));
+                if user.is_empty() {
+                    bail!("Invalid auth: a rule has an empty user name");
+                }
+                if pass.is_empty() {
+                    bail!("Invalid auth: the rule for user `{user}` has an empty password");
                 }
                 account_paths_pairs.push((user, pass, paths));
             }
@@ -115,7 +118,7 @@ impl AccessControl {
             let mut access_paths = AccessPaths::default();
             access_paths
                 .merge(paths)
-                .ok_or_else(|| anyhow!("Invalid auth value `@{paths}"))?;
+                .ok_or_else(|| anyhow!("Invalid auth: bad paths in the anonymous rule"))?;
             anonymous = Some(access_paths);
         }
         let mut users = IndexMap::new();
@@ -123,7 +126,7 @@ impl AccessControl {
             let mut access_paths = AccessPaths::default();
             access_paths
                 .merge(paths)
-                .ok_or_else(|| anyhow!("Invalid auth value `{user}:***@{paths}`"))?;
+                .ok_or_else(|| anyhow!("Invalid auth: bad paths in the rule for user `{user}`"))?;
             if let Some(anon_ap) = &anonymous {
                 let orig_user = access_paths.clone();
                 access_paths.absorb_anon(
@@ -1447,20 +1450,6 @@ fn create_nonce() -> Result<String> {
     Ok(n[..NONCE_LEN].to_string())
 }
 
-/// Return the auth rule `rule` (`user:pass@/paths`) with its password
-/// replaced by `***`, for an error message, which may end up in a log. When
-/// `rule` lacks `@/`, everything after the first `:` counts as the password.
-fn redact_rule(rule: &str) -> String {
-    let (account, paths) = match rule.find("@/") {
-        Some(i) => rule.split_at(i),
-        None => (rule, ""),
-    };
-    match account.split_once(':') {
-        Some((user, _)) => format!("{user}:***{paths}"),
-        None => rule.to_string(),
-    }
-}
-
 fn split_account_paths(s: &str) -> Option<(&str, &str)> {
     let i = s.find("@/")?;
     Some((&s[0..i], &s[i + 1..]))
@@ -1501,13 +1490,17 @@ mod tests {
     fn test_invalid_auth_errors_hide_the_password() {
         for rule in [
             "user:s3cret",
+            "user=s3cret",
             "user:s3cret@dir:rw",
             ":s3cret@/:rw",
             "user:s3cret@/dir:bogus",
+            "user:p@/s3cret:x@/:rw",
+            "admin:pw@/:rw,user:s3cret@/:ro",
+            "@/:rw,user:s3cret@/:rw",
         ] {
             let err = AccessControl::new(&[rule]).unwrap_err().to_string();
+            assert!(err.starts_with("Invalid auth: "), "{err}");
             assert!(!err.contains("s3cret"), "{err}");
-            assert!(err.contains(":***"), "{err}");
         }
     }
 
