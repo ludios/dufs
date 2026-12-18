@@ -421,7 +421,7 @@ impl Args {
         if let Some(config_path) = matches.get_one::<PathBuf>("config") {
             let contents = std::fs::read_to_string(config_path)
                 .with_context(|| format!("Failed to read config at {}", config_path.display()))?;
-            args = serde_saphyr::from_str(&contents)
+            args = parse_config(&contents)
                 .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
             check_legacy_advanced_keys(&contents)
                 .with_context(|| format!("Failed to load config at {}", config_path.display()))?;
@@ -742,8 +742,17 @@ struct LegacyAdvancedKeys {
     resumable_upload_min_size: Option<serde::de::IgnoredAny>,
 }
 
+/// Deserialize the YAML config file's `contents`. An error gives the line and
+/// column, but not the lines around them: those can hold `auth` passwords.
+fn parse_config<'de, T: Deserialize<'de>>(contents: &'de str) -> Result<T> {
+    Ok(serde_saphyr::from_str_with_options(
+        contents,
+        serde_saphyr::options! { with_snippet: false },
+    )?)
+}
+
 fn check_legacy_advanced_keys(contents: &str) -> Result<()> {
-    let legacy: LegacyAdvancedKeys = serde_saphyr::from_str(contents)?;
+    let legacy: LegacyAdvancedKeys = parse_config(contents)?;
     let mut keys = vec![];
     if legacy.sort.is_some() {
         keys.push("sort");
@@ -783,7 +792,7 @@ struct RemovedKeys {
 }
 
 fn check_removed_keys(contents: &str) -> Result<()> {
-    let removed: RemovedKeys = serde_saphyr::from_str(contents)?;
+    let removed: RemovedKeys = parse_config(contents)?;
     if removed.allow_symlink.is_some() {
         bail!("`allow-symlink` has been removed, use `external-symlinks` instead");
     }
@@ -1098,6 +1107,24 @@ mod tests {
         assert_eq!(args.serve_path, cwd);
         assert_eq!(args.port, default_port());
         assert_eq!(args.addrs, default_addrs());
+    }
+
+    #[test]
+    fn test_config_file_error_hides_the_auth_lines() {
+        let tmpdir = assert_fs::TempDir::new().unwrap();
+        let config_file = tmpdir.child("config.yaml");
+        config_file
+            .write_str("auth:\n  - admin:s3cret@/:rw\n  - user:pw@/dir:bogus\n")
+            .unwrap();
+
+        let cli = build_cli();
+        let matches = cli
+            .try_get_matches_from(vec!["", "-c", &config_file.to_string_lossy()])
+            .unwrap();
+        let err = format!("{:?}", Args::parse(matches).unwrap_err());
+        assert!(err.contains("Invalid auth"), "{err}");
+        assert!(err.contains("line 2"), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
     }
 
     #[test]
